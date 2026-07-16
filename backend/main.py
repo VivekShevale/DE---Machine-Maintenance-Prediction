@@ -10,12 +10,16 @@ import logging
 import os
 import sys
 import traceback
+from collections import deque
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
+from threading import Lock
 
 import numpy as np
 import pandas as pd
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 
 # ---------------------------------------------------------------------------
 # Ensure the backend directory is on sys.path so that maintenance_ml is
@@ -26,7 +30,11 @@ if str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
 from api.preprocessing import InferencePreprocessor  # noqa: E402
-from api.schemas import PredictionRequest, PredictionResponse  # noqa: E402
+from api.schemas import (  # noqa: E402
+    MachineReading,
+    PredictionRequest,
+    PredictionResponse,
+)
 from maintenance_ml.utils.model_io import load_model  # noqa: E402
 
 # ---------------------------------------------------------------------------
@@ -63,6 +71,57 @@ _LABEL_MAP = {0: "No Failure", 1: "Failure"}
 model = None
 preprocessor = None
 
+# ---------------------------------------------------------------------------
+# In-memory live-data store
+# ---------------------------------------------------------------------------
+# This is what makes data "live" for the frontend: every time the simulator
+# POSTs to /predict, we cache the reading + prediction here (in addition to
+# returning it in the HTTP response). The frontend polls GET /machines,
+# GET /machines/{id}/history and GET /alerts to read this store, instead of
+# generating numbers with Math.random() in the browser.
+#
+# NOTE: this is a single-process in-memory store, which is appropriate for a
+# prototype / single-worker deployment. If the API is ever run with multiple
+# uvicorn workers or replicas, this must move to a shared store (e.g. Redis)
+# since each worker would otherwise have its own disconnected copy.
+_HISTORY_MAXLEN = 200
+_ALERTS_MAXLEN = 200
+
+_store_lock = Lock()
+_latest_readings: dict[str, dict] = {}
+_history: dict[str, deque] = {}
+_alerts: deque = deque(maxlen=_ALERTS_MAXLEN)
+
+
+def _record_reading(request: "PredictionRequest", label: str, confidence: float) -> dict:
+    """Build the stored record for a single prediction and cache it."""
+    record = {
+        "product_id": request.product_id,
+        "type": request.type,
+        "air_temperature": request.air_temperature,
+        "process_temperature": request.process_temperature,
+        "rotational_speed": request.rotational_speed,
+        "torque": request.torque,
+        "vibration_levels": request.vibration_levels,
+        "operational_hours": request.operational_hours,
+        "prediction": label,
+        "confidence": confidence,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+
+    with _store_lock:
+        _latest_readings[record["product_id"]] = record
+
+        hist = _history.setdefault(
+            record["product_id"], deque(maxlen=_HISTORY_MAXLEN)
+        )
+        hist.append(record)
+
+        if label == "Failure":
+            _alerts.appendleft(record)
+
+    return record
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -90,6 +149,31 @@ app = FastAPI(
     ),
     version="1.0.0",
     lifespan=lifespan,
+)
+
+# ---------------------------------------------------------------------------
+# CORS - the frontend (Vite dev server / deployed site) runs on a different
+# origin than this API, so the browser needs explicit permission to call it.
+# Origins can be overridden via the FRONTEND_ORIGINS env var (comma-separated)
+# for production deployments; defaults cover local dev.
+# ---------------------------------------------------------------------------
+_default_origins = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+]
+_env_origins = os.environ.get("FRONTEND_ORIGINS")
+_allowed_origins = (
+    [o.strip() for o in _env_origins.split(",") if o.strip()]
+    if _env_origins
+    else _default_origins
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_allowed_origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 
@@ -131,9 +215,68 @@ async def predict(request: PredictionRequest):
 
         logger.info("Prediction: %s | Confidence: %.2f", label, confidence)
 
+        _record_reading(request, label, confidence)
+
         return PredictionResponse(prediction=label, confidence=round(confidence, 4))
 
     except Exception as exc:
         error_msg = f"{type(exc).__name__}: {exc}"
         logger.error("Error occurred: %s\n%s", error_msg, traceback.format_exc())
         raise HTTPException(status_code=500, detail=error_msg) from exc
+
+
+# ---------------------------------------------------------------------------
+# Live-data read endpoints (consumed by the frontend)
+# ---------------------------------------------------------------------------
+@app.get("/machines", response_model=list[MachineReading])
+async def get_machines():
+    """Latest cached reading + prediction for every machine seen so far."""
+    with _store_lock:
+        return list(_latest_readings.values())
+
+
+@app.get("/machines/{machine_id}", response_model=MachineReading)
+async def get_machine(machine_id: str):
+    """Latest cached reading + prediction for a single machine."""
+    with _store_lock:
+        record = _latest_readings.get(machine_id)
+    if record is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No data yet for machine '{machine_id}'. "
+            "Has the simulator sent any readings for it?",
+        )
+    return record
+
+
+@app.get("/machines/{machine_id}/history", response_model=list[MachineReading])
+async def get_machine_history(machine_id: str, limit: int = 50):
+    """Recent readings for a machine, oldest first (for charts/trends)."""
+    with _store_lock:
+        hist = list(_history.get(machine_id, []))
+    if not hist:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No history yet for machine '{machine_id}'.",
+        )
+    return hist[-limit:]
+
+
+@app.get("/alerts", response_model=list[MachineReading])
+async def get_alerts(limit: int = 50):
+    """Most recent 'Failure' predictions across all machines, newest first."""
+    with _store_lock:
+        return list(_alerts)[:limit]
+
+
+@app.get("/health")
+async def health():
+    """Simple liveness/readiness check, also tells the frontend how many
+    machines currently have live data cached."""
+    with _store_lock:
+        machine_count = len(_latest_readings)
+    return {
+        "status": "ok",
+        "model_loaded": model is not None,
+        "machines_with_data": machine_count,
+    }

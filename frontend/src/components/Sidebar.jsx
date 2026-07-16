@@ -12,11 +12,13 @@ import {
   Users,
   FileText
 } from 'lucide-react';
+import { useLiveMachines } from '../hooks/useLiveData';
 
 const Sidebar = () => {
   const location = useLocation();
   const navigate = useNavigate();
-  
+  const { machines, isConnected } = useLiveMachines();
+
   const navItems = [
     { path: '/dashboard', icon: LayoutDashboard, label: 'Dashboard' },
     { path: '/sensors', icon: Activity, label: 'Sensor Data' },
@@ -26,13 +28,17 @@ const Sidebar = () => {
     { path: '/settings', icon: Shield, label: 'Settings' },
   ];
 
-  const machines = [
-    { id: 'machine-1', name: 'CNC #1', status: 'healthy', type: 'CNC', health: 92, uptime: 99.5, temp: 58, vibration: 2.8 },
-    { id: 'machine-2', name: 'Press #2', status: 'warning', type: 'Press', health: 65, uptime: 85.2, temp: 67, vibration: 4.1 },
-    { id: 'machine-3', name: 'Robot #3', status: 'healthy', type: 'Robot', health: 88, uptime: 96.8, temp: 52, vibration: 2.5 },
-    { id: 'machine-4', name: 'Cooling #4', status: 'critical', type: 'Cooling', health: 45, uptime: 72.1, temp: 72, vibration: 5.2 },
-    { id: 'machine-5', name: 'Conveyor #5', status: 'healthy', type: 'Conveyor', health: 78, uptime: 91.3, temp: 49, vibration: 2.1 },
-  ];
+  // Derive a simple status + health score from the real prediction/confidence
+  // coming from the backend, instead of hardcoded machine records.
+  const machineStatus = (m) => {
+    if (m.prediction === 'Failure') return 'critical';
+    if (m.confidence < 0.6) return 'warning';
+    return 'healthy';
+  };
+  const machineHealth = (m) =>
+    m.prediction === 'Failure'
+      ? Math.round((1 - m.confidence) * 100)
+      : Math.round(m.confidence * 100);
 
   const getStatusColor = (status) => {
     switch(status) {
@@ -44,13 +50,7 @@ const Sidebar = () => {
   };
 
   const handleMachineClick = (machine) => {
-    console.log(`Selected machine: ${machine.name}`);
-    navigate(`/machine/${machine.id}`, { 
-      state: { 
-        machineData: machine,
-        allMachines: machines 
-      } 
-    });
+    navigate(`/machine/${machine.product_id}`);
   };
 
   const handleNewMaintenance = () => {
@@ -74,7 +74,9 @@ const Sidebar = () => {
           </div>
           <div>
             <h2 className="text-lg font-bold text-gray-900">Factory Floor</h2>
-            <p className="text-xs text-gray-500">12 Machines Active</p>
+            <p className="text-xs text-gray-500">
+              {isConnected ? `${machines.length} Machines Reporting` : 'Connecting…'}
+            </p>
           </div>
         </div>
 
@@ -104,22 +106,25 @@ const Sidebar = () => {
         <div className="mt-8">
           <h3 className="text-sm font-semibold text-gray-900 mb-4 px-4">Machine Status</h3>
           <div className="space-y-2">
+            {machines.length === 0 && (
+              <p className="px-4 text-xs text-gray-400">Waiting for simulator data…</p>
+            )}
             {machines.map((machine) => (
               <button
-                key={machine.id}
+                key={machine.product_id}
                 onClick={() => handleMachineClick(machine)}
                 className="flex items-center justify-between px-4 py-2 hover:bg-gray-50 rounded-lg cursor-pointer w-full text-left"
               >
                 <div className="flex items-center gap-3">
-                  <div className={`w-2 h-2 rounded-full ${getStatusColor(machine.status)}`} />
-                  <span className="text-sm text-gray-700 truncate">{machine.name}</span>
+                  <div className={`w-2 h-2 rounded-full ${getStatusColor(machineStatus(machine))}`} />
+                  <span className="text-sm text-gray-700 truncate">{machine.product_id}</span>
                 </div>
                 <span className={`text-xs font-medium px-2 py-1 rounded ${
-                  machine.health > 80 ? 'bg-green-100 text-green-800' :
-                  machine.health > 60 ? 'bg-amber-100 text-amber-800' :
+                  machineHealth(machine) > 80 ? 'bg-green-100 text-green-800' :
+                  machineHealth(machine) > 60 ? 'bg-amber-100 text-amber-800' :
                   'bg-red-100 text-red-800'
                 }`}>
-                  {machine.health}%
+                  {machineHealth(machine)}%
                 </span>
               </button>
             ))}
@@ -154,16 +159,23 @@ const Sidebar = () => {
           </div>
         </div>
 
-        {/* System Status */}
+        {/* Backend Connection Status */}
         <div className="mt-8 p-4 bg-gradient-to-r from-gray-900 to-gray-800 rounded-lg">
           <div className="flex items-center justify-between mb-2">
-            <span className="text-sm font-medium text-gray-300">System Uptime</span>
-            <span className="text-sm font-bold text-green-400">99.8%</span>
+            <span className="text-sm font-medium text-gray-300">Simulator Feed</span>
+            <span className={`text-sm font-bold ${isConnected ? 'text-green-400' : 'text-red-400'}`}>
+              {isConnected ? 'Connected' : 'Disconnected'}
+            </span>
           </div>
           <div className="w-full bg-gray-700 rounded-full h-2">
-            <div className="bg-green-500 h-2 rounded-full" style={{ width: '99.8%' }}></div>
+            <div
+              className={`h-2 rounded-full ${isConnected ? 'bg-green-500' : 'bg-red-500'}`}
+              style={{ width: isConnected ? '100%' : '10%' }}
+            />
           </div>
-          <p className="text-xs text-gray-400 mt-2">Last updated: 2 mins ago</p>
+          <p className="text-xs text-gray-400 mt-2">
+            {isConnected ? `${machines.length} machine(s) reporting` : 'Check backend / simulator are running'}
+          </p>
         </div>
       </div>
     </aside>
