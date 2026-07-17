@@ -2,6 +2,14 @@
 .env
 __pycache__/
 *.pyc
-venv/   
+venv/
 logs/
 *.log
+
+# Runtime persistent store (re-seeded automatically on backend startup)
+data_store/
+backend/data_store/
+
+# Frontend build + deps
+node_modules/
+dist/

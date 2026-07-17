@@ -1,5 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
-import { getMachines, getMachineHistory, getAlerts } from '../services/api';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  getMachines,
+  getMachineHistory,
+  getAlerts,
+  getRegistryMachines,
+} from '../services/api';
 
 // Matches the simulator's own loop interval (other/simulator/simulator.py
 // sleeps 3s between rounds), so we're never polling faster than new data
@@ -102,40 +107,80 @@ export function useMachineHistory(machineId, limit = 50) {
   return { history, isConnected, error, loading };
 }
 
-/** Polls for the most recent "Failure" predictions across all machines. */
-export function useLiveAlerts(limit = 50) {
+/**
+ * Polls the machine registry (metadata + connectivity + merged live health).
+ * Returns a `refresh` callback so pages can re-fetch immediately after a
+ * create/update/delete instead of waiting for the next poll.
+ */
+export function useRegistryMachines() {
+  const [machines, setMachines] = useState([]);
+  const [isConnected, setIsConnected] = useState(false);
+  const [error, setError] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const cancelledRef = useRef(false);
+
+  const refresh = useCallback(async () => {
+    try {
+      const data = await getRegistryMachines();
+      if (cancelledRef.current) return;
+      setMachines(data);
+      setIsConnected(true);
+      setError(null);
+    } catch (err) {
+      if (cancelledRef.current) return;
+      setIsConnected(false);
+      setError(err.message || 'Could not reach the backend API');
+    } finally {
+      if (!cancelledRef.current) setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    cancelledRef.current = false;
+    refresh();
+    const timer = setInterval(refresh, POLL_INTERVAL_MS);
+    return () => {
+      cancelledRef.current = true;
+      clearInterval(timer);
+    };
+  }, [refresh]);
+
+  return { machines, isConnected, error, loading, refresh };
+}
+
+/** Polls for the most recent structured alerts across all machines. */
+export function useLiveAlerts(limit = 200) {
   const [alerts, setAlerts] = useState([]);
   const [isConnected, setIsConnected] = useState(false);
   const [error, setError] = useState(null);
   const [loading, setLoading] = useState(true);
+  const cancelledRef = useRef(false);
 
-  useEffect(() => {
-    let cancelled = false;
-
-    async function poll() {
-      try {
-        const data = await getAlerts(limit);
-        if (cancelled) return;
-        setAlerts(data);
-        setIsConnected(true);
-        setError(null);
-      } catch (err) {
-        if (cancelled) return;
-        setIsConnected(false);
-        setError(err.message || 'Could not reach the backend API');
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
+  const refresh = useCallback(async () => {
+    try {
+      const data = await getAlerts(limit);
+      if (cancelledRef.current) return;
+      setAlerts(data);
+      setIsConnected(true);
+      setError(null);
+    } catch (err) {
+      if (cancelledRef.current) return;
+      setIsConnected(false);
+      setError(err.message || 'Could not reach the backend API');
+    } finally {
+      if (!cancelledRef.current) setLoading(false);
     }
-
-    poll();
-    const timer = setInterval(poll, POLL_INTERVAL_MS);
-
-    return () => {
-      cancelled = true;
-      clearInterval(timer);
-    };
   }, [limit]);
 
-  return { alerts, isConnected, error, loading };
+  useEffect(() => {
+    cancelledRef.current = false;
+    refresh();
+    const timer = setInterval(refresh, POLL_INTERVAL_MS);
+    return () => {
+      cancelledRef.current = true;
+      clearInterval(timer);
+    };
+  }, [refresh]);
+
+  return { alerts, isConnected, error, loading, refresh };
 }

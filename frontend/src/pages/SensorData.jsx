@@ -94,7 +94,7 @@ const SensorData = () => {
           <AlertTriangle size={20} className="mt-0.5" />
           <div>
             <p className="font-medium">Can't reach the backend API</p>
-            <p className="text-sm">{error}. Make sure backend/main.py and other/simulator/main.py (or simulator.py) are running.</p>
+            <p className="text-sm">{error}. Make sure the backend (backend/main.py) and the simulator (simulator/simulator.py) are running.</p>
           </div>
         </div>
       )}

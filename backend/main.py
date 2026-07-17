@@ -18,7 +18,7 @@ from threading import Lock
 
 import numpy as np
 import pandas as pd
-from fastapi import FastAPI, HTTPException
+from fastapi import Body, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
 # ---------------------------------------------------------------------------
@@ -29,11 +29,18 @@ _BACKEND_DIR = Path(__file__).resolve().parent
 if str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
+from api import analytics, store  # noqa: E402
 from api.preprocessing import InferencePreprocessor  # noqa: E402
 from api.schemas import (  # noqa: E402
+    ConnectivityUpdate,
+    MachineCreate,
     MachineReading,
+    MachineUpdate,
+    MaintenanceCreate,
+    MaintenanceUpdate,
     PredictionRequest,
     PredictionResponse,
+    SettingsUpdate,
 )
 from maintenance_ml.utils.model_io import load_model  # noqa: E402
 
@@ -120,6 +127,21 @@ def _record_reading(request: "PredictionRequest", label: str, confidence: float)
         if label == "Failure":
             _alerts.appendleft(record)
 
+    # Keep the registry's last-seen / running-hours in sync, and raise a
+    # structured, de-duplicated alert (one active alert per machine) so the
+    # Alerts page has something to acknowledge instead of a raw failure stream.
+    store.note_reading(record["product_id"], record["operational_hours"])
+    rec = analytics.recommend(record)
+    if rec["severity"] in ("high", "critical") and not store.has_active_alert(
+        record["product_id"]
+    ):
+        severity = analytics.alert_severity(record)
+        message = (
+            f"{record['product_id']}: {rec['recommendation']} "
+            f"({label}, {round(confidence * 100)}% confidence)"
+        )
+        store.add_alert(record, severity, message)
+
     return record
 
 
@@ -132,6 +154,9 @@ async def lifespan(app: FastAPI):
     model = load_model(str(_MODEL_PATH))
 
     preprocessor = InferencePreprocessor()
+
+    store.init()
+    logger.info("Persistent store initialised (%d machines)", len(store.list_machines()))
 
     logger.info("API started successfully")
     yield
@@ -280,3 +305,188 @@ async def health():
         "model_loaded": model is not None,
         "machines_with_data": machine_count,
     }
+
+
+# ---------------------------------------------------------------------------
+# Helpers for registry endpoints
+# ---------------------------------------------------------------------------
+def _merge_machine(machine: dict) -> dict:
+    """Combine registry metadata with the latest live reading + derived health
+    so the management UI has a single object to render."""
+    with _store_lock:
+        reading = _latest_readings.get(machine["id"])
+    merged = dict(machine)
+    if reading:
+        merged["latest_reading"] = analytics.enrich(reading)
+        merged["health_score"] = analytics.health_score(reading)
+        merged["health_status"] = analytics.health_status(reading)
+        merged["prediction"] = reading["prediction"]
+        merged["confidence"] = reading["confidence"]
+        merged["remaining_useful_life"] = analytics.estimate_rul(reading)
+        merged["recommendation"] = analytics.recommend(reading)["recommendation"]
+        merged["last_reading_at"] = reading["timestamp"]
+        merged["has_live_data"] = True
+    else:
+        merged["latest_reading"] = None
+        merged["health_score"] = None
+        merged["health_status"] = "unknown"
+        merged["prediction"] = None
+        merged["confidence"] = None
+        merged["remaining_useful_life"] = None
+        merged["recommendation"] = "No live data yet"
+        merged["last_reading_at"] = None
+        merged["has_live_data"] = False
+    return merged
+
+
+# ---------------------------------------------------------------------------
+# Machine registry (management CRUD + connectivity)
+# ---------------------------------------------------------------------------
+@app.get("/api/machines")
+async def api_list_machines():
+    return [_merge_machine(m) for m in store.list_machines()]
+
+
+@app.get("/api/machines/{machine_id}")
+async def api_get_machine(machine_id: str):
+    machine = store.get_machine(machine_id)
+    if not machine:
+        raise HTTPException(status_code=404, detail=f"Machine '{machine_id}' not found.")
+    return _merge_machine(machine)
+
+
+@app.post("/api/machines", status_code=201)
+async def api_create_machine(payload: MachineCreate):
+    if store.machine_exists(payload.id):
+        raise HTTPException(
+            status_code=409, detail=f"Machine '{payload.id}' already exists."
+        )
+    machine = store.add_machine(payload.model_dump())
+    logger.info("Machine created: %s", machine["id"])
+    return _merge_machine(machine)
+
+
+@app.put("/api/machines/{machine_id}")
+async def api_update_machine(machine_id: str, payload: MachineUpdate):
+    machine = store.update_machine(
+        machine_id, payload.model_dump(exclude_unset=True)
+    )
+    if not machine:
+        raise HTTPException(status_code=404, detail=f"Machine '{machine_id}' not found.")
+    return _merge_machine(machine)
+
+
+@app.delete("/api/machines/{machine_id}")
+async def api_delete_machine(machine_id: str):
+    if not store.delete_machine(machine_id):
+        raise HTTPException(status_code=404, detail=f"Machine '{machine_id}' not found.")
+    with _store_lock:
+        _latest_readings.pop(machine_id, None)
+        _history.pop(machine_id, None)
+    logger.info("Machine deleted: %s", machine_id)
+    return {"status": "deleted", "id": machine_id}
+
+
+@app.post("/api/machines/{machine_id}/connectivity")
+async def api_set_connectivity(machine_id: str, payload: ConnectivityUpdate):
+    machine = store.set_connectivity(
+        machine_id, connected=payload.connected, monitoring=payload.monitoring
+    )
+    if not machine:
+        raise HTTPException(status_code=404, detail=f"Machine '{machine_id}' not found.")
+    return _merge_machine(machine)
+
+
+# ---------------------------------------------------------------------------
+# Simulator integration — tells the simulator which machines to stream.
+# A real IoT gateway would consult the same registry, so nothing else changes
+# when the simulator is replaced by physical devices.
+# ---------------------------------------------------------------------------
+@app.get("/simulator/targets")
+async def api_simulator_targets():
+    return store.simulator_targets()
+
+
+# ---------------------------------------------------------------------------
+# Alerts (structured, acknowledgeable)
+# ---------------------------------------------------------------------------
+@app.get("/api/alerts")
+async def api_list_alerts(limit: int = 200):
+    return store.list_alerts(limit)
+
+
+@app.post("/api/alerts/{alert_id}/acknowledge")
+async def api_acknowledge_alert(alert_id: str):
+    alert = store.acknowledge_alert(alert_id)
+    if not alert:
+        raise HTTPException(status_code=404, detail=f"Alert '{alert_id}' not found.")
+    return alert
+
+
+# ---------------------------------------------------------------------------
+# Maintenance records + recommendations
+# ---------------------------------------------------------------------------
+@app.get("/api/maintenance")
+async def api_list_maintenance():
+    return store.list_maintenance()
+
+
+@app.post("/api/maintenance", status_code=201)
+async def api_create_maintenance(payload: MaintenanceCreate):
+    record = store.add_maintenance(payload.model_dump())
+    return record
+
+
+@app.put("/api/maintenance/{record_id}")
+async def api_update_maintenance(record_id: str, payload: MaintenanceUpdate):
+    record = store.update_maintenance(
+        record_id, payload.model_dump(exclude_unset=True)
+    )
+    if not record:
+        raise HTTPException(status_code=404, detail=f"Record '{record_id}' not found.")
+    return record
+
+
+@app.delete("/api/maintenance/{record_id}")
+async def api_delete_maintenance(record_id: str):
+    if not store.delete_maintenance(record_id):
+        raise HTTPException(status_code=404, detail=f"Record '{record_id}' not found.")
+    return {"status": "deleted", "id": record_id}
+
+
+@app.get("/api/maintenance/recommendations")
+async def api_maintenance_recommendations():
+    """Live recommendations, one per machine that currently has data."""
+    with _store_lock:
+        readings = list(_latest_readings.values())
+    out = []
+    for reading in readings:
+        rec = analytics.recommend(reading)
+        out.append(
+            {
+                "machine_id": reading["product_id"],
+                "recommendation": rec["recommendation"],
+                "severity": rec["severity"],
+                "priority": rec["priority"],
+                "prediction": reading["prediction"],
+                "confidence": reading["confidence"],
+                "health_score": analytics.health_score(reading),
+                "remaining_useful_life": analytics.estimate_rul(reading),
+                "timestamp": reading["timestamp"],
+            }
+        )
+    out.sort(key=lambda r: r["priority"])
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Settings (persisted configuration)
+# ---------------------------------------------------------------------------
+@app.get("/api/settings")
+async def api_get_settings():
+    return store.get_settings()
+
+
+@app.put("/api/settings")
+async def api_update_settings(payload: SettingsUpdate = Body(...)):
+    return store.update_settings(payload.model_dump(exclude_unset=True))

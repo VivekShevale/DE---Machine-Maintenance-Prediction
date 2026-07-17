@@ -1,3 +1,5 @@
+from typing import Optional
+
 from pydantic import BaseModel, Field
 
 
@@ -57,3 +59,74 @@ class MachineReading(BaseModel):
     prediction: str
     confidence: float
     timestamp: str
+
+
+# ---------------------------------------------------------------------------
+# Machine registry (management CRUD) request bodies
+# ---------------------------------------------------------------------------
+class MachineCreate(BaseModel):
+    id: str = Field(..., description="Machine / Product ID, e.g. M5")
+    name: Optional[str] = None
+    machine_type: Optional[str] = ""
+    quality_type: str = Field("L", pattern="^[LMHlmh]$")
+    manufacturer: Optional[str] = ""
+    model_number: Optional[str] = ""
+    installation_date: Optional[str] = ""
+    plant: Optional[str] = ""
+    department: Optional[str] = ""
+    status: Optional[str] = "operational"
+    description: Optional[str] = ""
+    operational_hours: Optional[float] = 0
+    connected: Optional[bool] = True
+    monitoring: Optional[bool] = True
+
+
+class MachineUpdate(BaseModel):
+    name: Optional[str] = None
+    machine_type: Optional[str] = None
+    quality_type: Optional[str] = Field(None, pattern="^[LMHlmh]$")
+    manufacturer: Optional[str] = None
+    model_number: Optional[str] = None
+    installation_date: Optional[str] = None
+    plant: Optional[str] = None
+    department: Optional[str] = None
+    status: Optional[str] = None
+    description: Optional[str] = None
+    operational_hours: Optional[float] = None
+
+
+class ConnectivityUpdate(BaseModel):
+    connected: Optional[bool] = None
+    monitoring: Optional[bool] = None
+
+
+class MaintenanceCreate(BaseModel):
+    machine_id: str = ""
+    machine_name: Optional[str] = ""
+    type: str = "Preventive"
+    component: Optional[str] = ""
+    description: Optional[str] = ""
+    technician: Optional[str] = ""
+    status: str = "scheduled"
+    date: Optional[str] = None
+    duration_hours: Optional[float] = 0
+    cost: Optional[float] = 0
+    notes: Optional[str] = ""
+
+
+class MaintenanceUpdate(BaseModel):
+    type: Optional[str] = None
+    component: Optional[str] = None
+    description: Optional[str] = None
+    technician: Optional[str] = None
+    status: Optional[str] = None
+    date: Optional[str] = None
+    duration_hours: Optional[float] = None
+    cost: Optional[float] = None
+    notes: Optional[str] = None
+
+
+class SettingsUpdate(BaseModel):
+    general: Optional[dict] = None
+    notifications: Optional[dict] = None
+    thresholds: Optional[dict] = None
